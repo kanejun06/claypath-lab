@@ -157,6 +157,13 @@ details summary{cursor:pointer;color:var(--fg2);font-size:12px}
       <div class="row"><label for="height">全体の高さ</label><input id="height" type="number" step="1" min="1" max="300" value="18"><span class="unit">mm</span></div>
       <div class="row"><label for="bottomN">底面の層数</label><input id="bottomN" type="number" step="1" min="0" max="12" value="3"><span class="unit">層</span></div>
       <div class="row"><label for="fillPitch">底面の線間隔（線幅比）</label><input id="fillPitch" type="number" step="0.05" min="0.5" max="2" value="1.0"></div>
+      <div class="row"><label class="toggle"><input id="texOn" type="checkbox">底面の一番上の層にテクスチャ（Z の上下）</label></div>
+      <div class="row"><label for="texPat">模様</label><select id="texPat"><option value="tatami">畳（織り目）</option><option value="stripe">縞</option><option value="grid">格子</option><option value="dots">ドット</option><option value="rings">同心円</option><option value="rays">放射</option></select></div>
+      <div class="row"><label for="texAmp">高さ</label><input id="texAmp" type="number" step="0.1" min="0" max="2" value="0.6"><span class="unit">mm</span></div>
+      <div class="row"><label for="texPitch">ピッチ</label><input id="texPitch" type="number" step="0.5" min="2" max="40" value="4"><span class="unit">mm</span></div>
+      <div class="row"><label for="texAngle">向き</label><input id="texAngle" type="number" step="5" min="-180" max="180" value="0"><span class="unit">°</span></div>
+      <div class="row"><label for="texEdge">縁（平らに残す幅）</label><input id="texEdge" type="number" step="0.5" min="0" max="20" value="3"><span class="unit">mm</span></div>
+      <div class="note">底面の一番上の層を刷るとき、ノズルを模様に合わせて上げ下げする（下の層より下には下げない）。上げた所は、そのぶん押出も増やして盛り上げる。畳は、ピッチごとの畝が 2 ピッチごとに半分ずれる織り目。縁は枠から平らに残す幅で、壁の 1 層目がここに乗る。高さは層高（0.9 mm）以下から試す。</div>
       <div class="note">底面は枠（角・丸、または SVG の最も大きい閉じた形）の内側を平行線で埋め、層ごとに向きを90°変える。枠がなければ全体を囲む四角を使う。</div>
     </section>
 
@@ -576,6 +583,103 @@ function finalize(text,M){ if(!PROFILE.creality) return text;
 window.ClayPrinter={PROFILE, PROFILES, PROFILE_ID, LOCK, teacher, apply, reapply, adopt, key, finalize, scale:()=>scaleOn?scaleK():1, setScale};
 })();
 </script>
+<script>/* ---- inlined from shared/fill.js ---- */
+/* ClayPath Lab / ClayMorph Lab — shared bottom fill
+ *
+ * Fills the bottom layers of a vase-mode part from its per-layer contours (each {pts:Float32Array(N*2), cx, cy}, CCW,
+ * index-aligned). Concentric spiral rings when they can reach the centre; otherwise (necks, notches) one outline ring plus
+ * back-and-forth lines turned 90 degrees per layer. The last bottom layer always ends on the outline at index 0, where
+ * the wall spiral starts.
+ */
+window.ClayFill=(function(){
+"use strict";
+function inPoly(p,pts){ let c=false; for(let i=0,j=pts.length-1;i<pts.length;j=i++){ const a=pts[i],b=pts[j]; if(((a[1]>p[1])!==(b[1]>p[1])) && p[0]<(b[0]-a[0])*(p[1]-a[1])/(b[1]-a[1])+a[0]) c=!c; } return c; }
+// parallel lines at "pitch" spacing clipped to the polygon (even-odd), trimmed by "inset" at both ends
+function hatchSegs(poly,ang,pitch,inset){ const c=Math.cos(ang), s=Math.sin(ang); const R=poly.map(p=>[p[0]*c+p[1]*s, -p[0]*s+p[1]*c]); let y0=1e9,y1=-1e9; for(const p of R){ y0=Math.min(y0,p[1]); y1=Math.max(y1,p[1]); }
+  const segs=[]; const n=R.length;
+  for(let y=y0+inset*0.75; y<=y1-inset*0.75+1e-9; y+=pitch){ const xs=[]; for(let k=0;k<n;k++){ const a=R[k],b=R[(k+1)%n]; if((a[1]<=y)!==(b[1]<=y)) xs.push(a[0]+(y-a[1])/(b[1]-a[1])*(b[0]-a[0])); } xs.sort((u,v)=>u-v);
+    for(let k=0;k+1<xs.length;k+=2){ const xa=xs[k]+inset, xb=xs[k+1]-inset; if(xb-xa>0.5) segs.push([[xa,y],[xb,y]].map(p=>[p[0]*c-p[1]*s, p[0]*s+p[1]*c])); } }
+  return segs; }
+// o: {contours, N, nB, lh, H, spiral, pitch, ext, bottomShape:'wall'|'stl', fillMode:'auto'|'concentric'|'zigzag', wallDxy(theta,z), pts}
+// pushes points into o.pts and returns what the stats need
+function bottom(o){ const {contours,N,nB,lh,H,spiral,pitch,wallDxy,pts}=o; o.fillMode=o.fillMode||'auto'; const d2r0=Math.PI/180;
+  let lastC=null, fillRings=0, fillConcave=0, fillZig=0, fillTravel=0, bottomWaveMax=0;
+  for(let k=0;k<nB;k++){ const c=contours[k]||lastC; if(!c) continue; lastC=c; const z=(k+1)*lh;
+    // inward vertex normals (miter-limited)
+    const nxs=new Float32Array(N), nys=new Float32Array(N);
+    for(let i=0;i<N;i++){ const a=(i+N-1)%N, b=(i+1)%N; let e1x=c.pts[i*2]-c.pts[a*2], e1y=c.pts[i*2+1]-c.pts[a*2+1]; let e2x=c.pts[b*2]-c.pts[i*2], e2y=c.pts[b*2+1]-c.pts[i*2+1];
+      const l1=Math.hypot(e1x,e1y)||1, l2=Math.hypot(e2x,e2y)||1; e1x/=l1;e1y/=l1;e2x/=l2;e2y/=l2; // CCW: inward normal = (-ty, tx)
+      let nx=(-e1y-e2y)/2, ny=(e1x+e2x)/2; const nl=Math.hypot(nx,ny)||1; nx/=nl; ny/=nl; const cosh=Math.max(0.5,(-e1y*nx+e1x*ny)); nxs[i]=nx/cosh; nys[i]=ny/cosh;
+      if((e1x*e2y-e1y*e2x)<-1e-3) fillConcave++; }
+    // how deep can we go: ring stays valid while every edge keeps its direction and area stays positive
+    const ringOK=d=>{ let area=0; for(let i=0;i<N;i++){ const b=(i+1)%N; const x1=c.pts[i*2]+nxs[i]*d, y1=c.pts[i*2+1]+nys[i]*d, x2=c.pts[b*2]+nxs[b]*d, y2=c.pts[b*2+1]+nys[b]*d; area+=x1*y2-x2*y1;
+        const ox=c.pts[b*2]-c.pts[i*2], oy=c.pts[b*2+1]-c.pts[i*2+1]; if((x2-x1)*ox+(y2-y1)*oy<0) return false; } return area>pitch*pitch; };
+    let R=0; while(R<400 && ringOK((R+1)*pitch)) R++; fillRings=Math.max(fillRings,R); const ext=o.ext;
+    const outward = ((nB-1-k)%2)===0; // last bottom layer ends at the outer ring where the wall starts
+    // innermost ring -> its centroid, so the final turn closes the centre
+    // wavy outline: the outer ring follows the wall's first layer, inner rings fade back to the STL shape
+    const wv=new Float32Array(N), rnx=new Float32Array(N), rny=new Float32Array(N); let wmax=0;
+    for(let i=0;i<N;i++){ const x0=c.pts[i*2]-c.cx, y0=c.pts[i*2+1]-c.cy; const r0=Math.hypot(x0,y0)||1; rnx[i]=x0/r0; rny[i]=y0/r0;
+      if(o.bottomShape==='wall'){ const zw=(nB+1)*lh+(spiral?(i/N)*lh:0); wv[i]=wallDxy(Math.atan2(y0,x0),zw); wmax=Math.max(wmax,Math.abs(wv[i])); } }
+    bottomWaveMax=Math.max(bottomWaveMax,wmax); const fd=Math.max(2*pitch,4*wmax+pitch); // fade distance
+    const fadeAt=d=> d<=0?1:Math.max(0,1-d/fd);
+    // concentric rings stop where the offset would fold over (necks, notches). If a sizeable area is left inside, the single
+    // "turn to the centre" cannot fill it, so fall back to an outline plus back-and-forth fill.
+    let innerA=0; { const d=R*pitch; for(let i=0;i<N;i++){ const b=(i+1)%N; innerA+=(c.pts[i*2]+nxs[i]*d)*(c.pts[b*2+1]+nys[b]*d)-(c.pts[b*2]+nxs[b]*d)*(c.pts[i*2+1]+nys[i]*d); } innerA=Math.abs(innerA)/2; }
+    const useZig = o.fillMode==='zigzag' || (o.fillMode==='auto' && innerA>Math.PI*(1.5*pitch)**2);
+    if(useZig){ fillZig++;
+      const ring=[]; for(let e=ext;e>=0;e--){ const d=-e*pitch; for(let i=(e<ext?1:0);i<=N;i++){ const ii=i%N; ring.push([c.pts[ii*2]+nxs[ii]*d+rnx[ii]*wv[ii], c.pts[ii*2+1]+nys[ii]*d+rny[ii]*wv[ii]]); } }
+      const poly=[]; for(let i=0;i<N;i++) poly.push([c.pts[i*2]+rnx[i]*wv[i], c.pts[i*2+1]+rny[i]*wv[i]]);
+      const segs=hatchSegs(poly,(45+90*(k%2))*d2r0,pitch,pitch*0.9);
+      const push=(q,travel)=>{ const dx=q[0]-c.cx,dy=q[1]-c.cy; const dd=Math.hypot(dx,dy)||1; if(travel&&pts.length) fillTravel++; pts.push({x:q[0],y:q[1],z,theta:Math.atan2(dy,dx),h:z/H,nx:dx/dd,ny:dy/dd,layer:k,bottom:true,bm:1,travel:travel&&pts.length>0}); };
+      const emitHatch=(start,firstTravel)=>{ let cur=start, first=true; const rem=segs.slice();
+        while(rem.length){ let bi=0,rev=false,bd=1e18; for(let j=0;j<rem.length;j++){ const g=rem[j]; const d0=Math.hypot(g[0][0]-cur[0],g[0][1]-cur[1]), d1=Math.hypot(g[1][0]-cur[0],g[1][1]-cur[1]); if(d0<bd){bd=d0;bi=j;rev=false;} if(d1<bd){bd=d1;bi=j;rev=true;} }
+          const g=rem.splice(bi,1)[0]; const a=rev?g[1]:g[0], b=rev?g[0]:g[1];
+          // short hop between neighbouring lines stays inside: extrude it (zigzag) instead of lifting
+          const mid=[(cur[0]+a[0])/2,(cur[1]+a[1])/2]; const hop= bd<2.5*pitch && inPoly(mid,poly);
+          push(a, first? firstTravel : !hop); const sl=Math.hypot(b[0]-a[0],b[1]-a[1]), ns=Math.max(1,Math.ceil(sl/2)); for(let u=1;u<=ns;u++) push([a[0]+(b[0]-a[0])*u/ns, a[1]+(b[1]-a[1])*u/ns],false); cur=b; first=false; }
+        return cur; };
+      const last=k===nB-1;
+      if(last){ // fill first, then the outline, ending at the seam where the wall starts
+        emitHatch(pts.length? [pts[pts.length-1].x,pts[pts.length-1].y] : ring[0], true);
+        ring.forEach((q,j)=>push(q, j===0)); }
+      else { ring.forEach((q,j)=>push(q, j===0)); emitHatch(ring[ring.length-1], false); }
+      continue; }
+    const dR=R*pitch; let lcx=0,lcy=0; for(let i=0;i<N;i++){ lcx+=c.pts[i*2]+nxs[i]*dR; lcy+=c.pts[i*2+1]+nys[i]*dR; } lcx/=N; lcy/=N;
+    // the first turn runs as a closed ring at the outer offset (no radial step at the seam), then spirals inward
+    const ringEnd=(R+ext+1)*N, total=ringEnd+N; for(let s=0;s<=total;s++){ const ss=outward? total-s : s; const i=ss%N; let x,y;
+      let bm=1;
+      if(ss<=ringEnd){ const d=pitch*Math.max(0,ss-N)/N-ext*pitch; const f=fadeAt(d); x=c.pts[i*2]+nxs[i]*d+rnx[i]*wv[i]*f; y=c.pts[i*2+1]+nys[i]*d+rny[i]*wv[i]*f;
+        // ring spacing grows at peaks / shrinks in valleys while the wave fades: match extrusion to the local spacing
+        if(d>0&&d<fd) bm=Math.min(1.3,Math.max(0.7,1+wv[i]/fd)); }
+      else { const u=(ss-ringEnd)/N; const rx=c.pts[i*2]+nxs[i]*dR, ry=c.pts[i*2+1]+nys[i]*dR; x=rx+(lcx-rx)*u; y=ry+(lcy-ry)*u; }
+      const dx=x-c.cx,dy=y-c.cy; const dd=Math.hypot(dx,dy)||1;
+      pts.push({x,y,z,theta:Math.atan2(dy,dx),h:z/H,nx:dx/dd,ny:dy/dd,layer:k,bottom:true,bm,travel:s===0&&pts.length>0}); } }
+  return {lastC,fillRings,fillConcave,fillZig,fillTravel,bottomWaveMax}; }
+// Surface texture for the top bottom layer (used by ClayLine): height field amp × pattern(x,y) in mm, never negative,
+// fading to 0 within `edge` mm of the outline so the wall starts on a flat ring. Pattern coordinates are rotated by `angle`.
+const TEX={
+  tatami:(u,v,p)=>{ const band=Math.floor(v/(2*p)); return 0.5-0.5*Math.cos(2*Math.PI*(u/p+0.5*band)); },   // woven: ridges shift half a pitch every band
+  stripe:(u,v,p)=>0.5-0.5*Math.cos(2*Math.PI*u/p),
+  grid:(u,v,p)=>Math.max(0.5-0.5*Math.cos(2*Math.PI*u/p), 0.5-0.5*Math.cos(2*Math.PI*v/p)),
+  dots:(u,v,p)=>(0.5-0.5*Math.cos(2*Math.PI*u/p))*(0.5-0.5*Math.cos(2*Math.PI*v/p)),
+  rings:(u,v,p,r)=>0.5-0.5*Math.cos(2*Math.PI*r/p),
+  rays:(u,v,p,r,th,n)=>0.5-0.5*Math.cos(n*th),
+};
+// returns dz(x,y) for a closed outline poly [[x,y],...] (the edge fade is measured from it)
+function texField(o){ const {poly,pat,amp,pitch,angle,edge}=o; const fn=TEX[pat]||TEX.tatami; const N=poly.length;
+  let cx=0,cy=0; for(const q of poly){ cx+=q[0]; cy+=q[1]; } cx/=N; cy/=N;
+  let rAvg=0; for(const q of poly) rAvg+=Math.hypot(q[0]-cx,q[1]-cy); rAvg/=N;
+  const nRays=Math.max(3,Math.round(2*Math.PI*Math.max(rAvg-edge,pitch)/pitch));
+  const ca=Math.cos(angle*Math.PI/180), sa=Math.sin(angle*Math.PI/180);
+  const edgeDist=(x,y)=>{ let m=1e18; for(let i=0;i<N;i++){ const a=poly[i], b=poly[(i+1)%N]; const dx=b[0]-a[0],dy=b[1]-a[1], L2=dx*dx+dy*dy||1e-9;
+      let t=((x-a[0])*dx+(y-a[1])*dy)/L2; t=t<0?0:t>1?1:t; const d=Math.hypot(x-a[0]-dx*t,y-a[1]-dy*t); if(d<m) m=d; } return m; };
+  return (x,y)=>{ const X=x-cx,Y=y-cy, u=X*ca+Y*sa, v=-X*sa+Y*ca, r=Math.hypot(X,Y), th=Math.atan2(Y,X);
+    let f=fn(u+1e4*pitch,v+1e4*pitch,pitch,r,th,nRays); f=Math.min(1,Math.max(0,f));
+    const e=edge>0? Math.min(1,Math.max(0,(edgeDist(x,y)-edge*0.5)/(edge*0.5))) : 1; return amp*f*e*e*(3-2*e); }; }
+return {bottom, hatchSegs, inPoly, texField};
+})();
+</script>
 <script>/* ---- inlined from shared/templates.js ---- */
 /* ClayLine Lab / ClayPath Lab / ClayMorph Lab — example settings ("作例")
  * Each template is a set of changes from the page's start-up settings, applied in one step (undo with ⌘Z).
@@ -721,7 +825,7 @@ return {mount,show};
 // machine profile (shared/printer.js): fills and locks the machine inputs; falls back to the page's own values if the file is missing
 const MP=Object.assign({zF:40,retract:1,retractF:30,hop:1,skirtOff:6},(window.ClayPrinter&&ClayPrinter.PROFILE)||{}); if(window.ClayPrinter) ClayPrinter.apply();
 const $=id=>document.getElementById(id);
-const ids=['pxUnit','scale','sx','sy','step','frameMode','frameW','frameD','frameR','frameDia','layerH','height','bottomN','fillPitch','order','loops','join','joinMax','lineMax','snap','frameE','glideRet','endOv','lineE','rot','rotMode','rotMax','rotTarget','wallW','frameWm','useSW','wMin','wMax','baseF','vFirst','prime','lineW','filD','eMul','eFirst','travelF','hop','bedX','bedY','skirt'];
+const ids=['texOn','texPat','texAmp','texPitch','texAngle','texEdge','pxUnit','scale','sx','sy','step','frameMode','frameW','frameD','frameR','frameDia','layerH','height','bottomN','fillPitch','order','loops','join','joinMax','lineMax','snap','frameE','glideRet','endOv','lineE','rot','rotMode','rotMax','rotTarget','wallW','frameWm','useSW','wMin','wMax','baseF','vFirst','prime','lineW','filD','eMul','eFirst','travelF','hop','bedX','bedY','skirt'];
 const P={};
 function readP(){ for(const id of ids){ const el=$(id); P[id]= el.type==='checkbox'?el.checked : el.tagName==='SELECT'?el.value : +el.value; } }
 const D=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
@@ -948,12 +1052,22 @@ function build(){ if(!src) return; readP(); const lh=P.layerH; const nTot=Math.m
       for(let q=1;q<sg.pts.length;q++) pts.push({X:sg.pts[q][0],Y:sg.pts[q][1],Z,layer:k,m:sg.m,f,em:1,kind:sg.kind});
       cur=sg.pts[sg.pts.length-1]; });
     if(!isB){ perLayer.push({lj,lhop,lfr}); } }
+  // texture on the top bottom layer: lift Z along a pattern, extrude more where raised (shared/fill.js texField)
+  let texN=0, texMax=0;
+  if(P.texOn && nB>0 && P.texAmp>0 && window.ClayFill){ const base=basePoly(); const dzAt=ClayFill.texField({poly:base.pts,pat:P.texPat,amp:P.texAmp,pitch:Math.max(1,P.texPitch),angle:P.texAngle,edge:Math.max(0,P.texEdge)});
+    const step=Math.max(0.3,Math.min(0.8,P.texPitch/6)), L=nB-1, out=[];
+    for(const q of pts){ const pr=out[out.length-1];
+      if(q.layer!==L || q.travel || q.nd || q.glide || !pr || pr.layer!==L){ out.push(q); continue; }
+      const sl=Math.hypot(q.X-pr.X,q.Y-pr.Y), n=Math.max(1,Math.ceil(sl/step)); const x0=pr.X,y0=pr.Y;
+      for(let j=1;j<=n;j++){ const t=j/n, x=x0+(q.X-x0)*t, y=y0+(q.Y-y0)*t, dz=dzAt(x,y); const em=(q.em==null?1:q.em)*(1+dz/lh);
+        out.push(Object.assign({},q,{X:x,Y:y,Z:q.Z+dz,em,tex:dz})); if(dz>texMax) texMax=dz; texN++; } }
+    pts.length=0; for(const q of out) pts.push(q); }
   // stats
   let lenP=0,lenT=0,time=0; for(let i=1;i<pts.length;i++){ const a=pts[i-1],b=pts[i]; const s=Math.hypot(b.X-a.X,b.Y-a.Y,b.Z-a.Z); if(b.travel){ lenT+=s+2*P.hop; time+=(s+2*P.hop)/P.travelF; } else { if(!b.nd && !b.glide) lenP+=s; time+=s/b.f; } }
   let mnx=1e9,mny=1e9,mxx=-1e9,mxy=-1e9; for(const p of pts){ mnx=Math.min(mnx,p.X); mny=Math.min(mny,p.Y); mxx=Math.max(mxx,p.X); mxy=Math.max(mxy,p.Y); }
   bb={mn:[mnx,mny,0],mx:[mxx,mxy,nTot*lh]};
   const wl=perLayer.reduce((m,x)=>({lj:Math.max(m.lj,x.lj),lhop:Math.max(m.lhop,x.lhop),lfr:Math.max(m.lfr,x.lfr)}),{lj:0,lhop:0,lfr:0});
-  path={pts,layers:nTot,nB,lenP,lenT,time,wl,hops:pts.filter(p=>p.travel).length,rot:{degMin,degMax,maxStep,shift:rMax*maxStep*Math.PI/180,rMax,cover}};
+  path={pts,layers:nTot,nB,texN,texMax,lenP,lenT,time,wl,hops:pts.filter(p=>p.travel).length,rot:{degMin,degMax,maxStep,shift:rMax*maxStep*Math.PI/180,rMax,cover}};
   checks=analyze(); renderStats(); buildMesh(); }
 
 /* ================= checks (layer independent) ================= */
@@ -990,6 +1104,7 @@ function renderStats(){ const p=path, c=checks; $('timeBig').innerHTML=`${fmtTim
   $('sLen').textContent=`${(p.lenP/1000).toFixed(2)} m`; $('sTrav').textContent=`${(p.lenT/1000).toFixed(2)} m（${p.hops} 回）`;
   $('hud').textContent=`${fmtTime(p.time)} · ${p.layers} 層 · 壁の線 ${c.nOpen} 本 · 持ち上げ ${p.hops} 回${P.rot?` · 回転 ${p.rot.degMin.toFixed(0)}〜${p.rot.degMax.toFixed(0)}°`:''}`;
   const W=[]; const add=(cls,t)=>W.push(`<div class="warn ${cls}">${t}</div>`);
+  if(P.texOn && p.nB>0) add(p.texMax>P.layerH?'mid':'', p.texN? `底面の一番上の層にテクスチャ（${({tatami:'畳',stripe:'縞',grid:'格子',dots:'ドット',rings:'同心円',rays:'放射'})[P.texPat]||P.texPat}・最大 ${p.texMax.toFixed(2)} mm 上げる${p.texMax>P.layerH?'。層高より高い：線が浮いて途切れやすい':''}）` : 'テクスチャ：底面の層がない');
   if(P.eFirst!==1) add(P.eFirst<0.8||P.eFirst>1.2?'mid':'', `初層（1層目とスカート）の押出は ×${P.eFirst}（押出倍率 ${P.eMul} に掛ける）`);
   { const ww=wWall(), wf=wFrame(), lh=P.layerH; $('wNote').textContent=`壁の線 ${ww.toFixed(2)} mm・枠 ${wf.toFixed(2)} mm（線幅 ${P.lineW} mm に対して）`;
     const mx=Math.max(ww,wf)*(P.useSW?P.wMax:1), mn=Math.min(ww,wf)*(P.useSW?P.wMin:1);
@@ -1136,7 +1251,7 @@ function gcode(M){ /* M (optional): filled with the G-code line number of every 
     if(r.nd){ out.push(`G1 F${Math.round(MP.zF*60)} X${X(r.X)} Y${Y(r.Y)} Z${f3(r.Z)}`); lastF=Math.round(MP.zF*60); continue; }
     if(r.glide){ if(!gl){ out.push(';TYPE:GLIDE'); lastK='GLIDE'; if(P.glideRet) out.push(`G1 F${Math.round(MP.retractF*60)} E${f3(E-MP.retract)} ;retract`); gl=true; lastF=-1; } const F=Math.round(r.f*60); out.push(`G1 ${F!==lastF?`F${F} `:''}X${X(r.X)} Y${Y(r.Y)}`); lastF=F; continue; }
     const tk=r.kind==='join'?'JOIN':r.kind==='frame'?'FRAME':r.kind==='fill'?'FILL':'WALL'; if(tk!==lastK){ out.push(`;TYPE:${tk}`); lastK=tk; }
-    const s=Math.hypot(r.X-q.X,r.Y-q.Y,r.Z-q.Z); E+=s*ePerMm*r.m*(r.em==null?1:r.em)*(r.layer===0?P.eFirst:1); const F=Math.round(r.f*60); let line='G1 '; if(F!==lastF){ line+=`F${F} `; lastF=F; } line+=`X${X(r.X)} Y${Y(r.Y)} E${f3(E)}`; out.push(line); }
+    const s=Math.hypot(r.X-q.X,r.Y-q.Y,r.Z-q.Z); E+=s*ePerMm*r.m*(r.em==null?1:r.em)*(r.layer===0?P.eFirst:1); const F=Math.round(r.f*60); let line='G1 '; if(F!==lastF){ line+=`F${F} `; lastF=F; } line+=`X${X(r.X)} Y${Y(r.Y)}${Math.abs(r.Z-q.Z)>1e-6?` Z${f3(r.Z)}`:''} E${f3(E)}`; out.push(line); }
   if(M){ M[p.pts.length-1]=out.length-1; const st=[]; let ln=1; for(const o of out){ st.push(ln); ln+=o.split('\n').length; } for(let k=0;k<M.length;k++) if(M[k]!=null) M[k]=st[M[k]]; }
   out.push($('gEnd').value.trim()); const txt=out.join('\n')+'\n'; return (window.ClayPrinter&&ClayPrinter.finalize)? ClayPrinter.finalize(txt,M) : txt; }
 let dlCap; async function getDl(){ if(dlCap===undefined){ try{ dlCap = window.claude?.use ? await window.claude.use('downloads') : null; }catch(e){ dlCap=null; } } return dlCap; }

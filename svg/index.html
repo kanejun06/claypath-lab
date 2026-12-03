@@ -156,6 +156,13 @@ details summary{cursor:pointer;color:var(--fg2);font-size:12px}
       <div class="row"><label for="height">全体の高さ</label><input id="height" type="number" step="1" min="1" max="300" value="18"><span class="unit">mm</span></div>
       <div class="row"><label for="bottomN">底面の層数</label><input id="bottomN" type="number" step="1" min="0" max="12" value="3"><span class="unit">層</span></div>
       <div class="row"><label for="fillPitch">底面の線間隔（線幅比）</label><input id="fillPitch" type="number" step="0.05" min="0.5" max="2" value="1.0"></div>
+      <div class="row"><label class="toggle"><input id="texOn" type="checkbox">底面の一番上の層にテクスチャ（Z の上下）</label></div>
+      <div class="row"><label for="texPat">模様</label><select id="texPat"><option value="tatami">畳（織り目）</option><option value="stripe">縞</option><option value="grid">格子</option><option value="dots">ドット</option><option value="rings">同心円</option><option value="rays">放射</option></select></div>
+      <div class="row"><label for="texAmp">高さ</label><input id="texAmp" type="number" step="0.1" min="0" max="2" value="0.6"><span class="unit">mm</span></div>
+      <div class="row"><label for="texPitch">ピッチ</label><input id="texPitch" type="number" step="0.5" min="2" max="40" value="4"><span class="unit">mm</span></div>
+      <div class="row"><label for="texAngle">向き</label><input id="texAngle" type="number" step="5" min="-180" max="180" value="0"><span class="unit">°</span></div>
+      <div class="row"><label for="texEdge">縁（平らに残す幅）</label><input id="texEdge" type="number" step="0.5" min="0" max="20" value="3"><span class="unit">mm</span></div>
+      <div class="note">底面の一番上の層を刷るとき、ノズルを模様に合わせて上げ下げする（下の層より下には下げない）。上げた所は、そのぶん押出も増やして盛り上げる。畳は、ピッチごとの畝が 2 ピッチごとに半分ずれる織り目。縁は枠から平らに残す幅で、壁の 1 層目がここに乗る。高さは層高（0.9 mm）以下から試す。</div>
       <div class="note">底面は枠（角・丸、または SVG の最も大きい閉じた形）の内側を平行線で埋め、層ごとに向きを90°変える。枠がなければ全体を囲む四角を使う。</div>
     </section>
 
@@ -291,6 +298,7 @@ M82 ;absolute extrusion mode</textarea>
 
 <script src="../shared/nav.js"></script>
 <script src="../shared/printer.js"></script>
+<script src="../shared/fill.js"></script>
 <script src="../shared/templates.js"></script>
 <script src="../shared/gline.js"></script>
 <script src="../shared/tips.js"></script>
@@ -301,7 +309,7 @@ M82 ;absolute extrusion mode</textarea>
 // machine profile (shared/printer.js): fills and locks the machine inputs; falls back to the page's own values if the file is missing
 const MP=Object.assign({zF:40,retract:1,retractF:30,hop:1,skirtOff:6},(window.ClayPrinter&&ClayPrinter.PROFILE)||{}); if(window.ClayPrinter) ClayPrinter.apply();
 const $=id=>document.getElementById(id);
-const ids=['pxUnit','scale','sx','sy','step','frameMode','frameW','frameD','frameR','frameDia','layerH','height','bottomN','fillPitch','order','loops','join','joinMax','lineMax','snap','frameE','glideRet','endOv','lineE','rot','rotMode','rotMax','rotTarget','wallW','frameWm','useSW','wMin','wMax','baseF','vFirst','prime','lineW','filD','eMul','eFirst','travelF','hop','bedX','bedY','skirt'];
+const ids=['texOn','texPat','texAmp','texPitch','texAngle','texEdge','pxUnit','scale','sx','sy','step','frameMode','frameW','frameD','frameR','frameDia','layerH','height','bottomN','fillPitch','order','loops','join','joinMax','lineMax','snap','frameE','glideRet','endOv','lineE','rot','rotMode','rotMax','rotTarget','wallW','frameWm','useSW','wMin','wMax','baseF','vFirst','prime','lineW','filD','eMul','eFirst','travelF','hop','bedX','bedY','skirt'];
 const P={};
 function readP(){ for(const id of ids){ const el=$(id); P[id]= el.type==='checkbox'?el.checked : el.tagName==='SELECT'?el.value : +el.value; } }
 const D=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
@@ -528,12 +536,22 @@ function build(){ if(!src) return; readP(); const lh=P.layerH; const nTot=Math.m
       for(let q=1;q<sg.pts.length;q++) pts.push({X:sg.pts[q][0],Y:sg.pts[q][1],Z,layer:k,m:sg.m,f,em:1,kind:sg.kind});
       cur=sg.pts[sg.pts.length-1]; });
     if(!isB){ perLayer.push({lj,lhop,lfr}); } }
+  // texture on the top bottom layer: lift Z along a pattern, extrude more where raised (shared/fill.js texField)
+  let texN=0, texMax=0;
+  if(P.texOn && nB>0 && P.texAmp>0 && window.ClayFill){ const base=basePoly(); const dzAt=ClayFill.texField({poly:base.pts,pat:P.texPat,amp:P.texAmp,pitch:Math.max(1,P.texPitch),angle:P.texAngle,edge:Math.max(0,P.texEdge)});
+    const step=Math.max(0.3,Math.min(0.8,P.texPitch/6)), L=nB-1, out=[];
+    for(const q of pts){ const pr=out[out.length-1];
+      if(q.layer!==L || q.travel || q.nd || q.glide || !pr || pr.layer!==L){ out.push(q); continue; }
+      const sl=Math.hypot(q.X-pr.X,q.Y-pr.Y), n=Math.max(1,Math.ceil(sl/step)); const x0=pr.X,y0=pr.Y;
+      for(let j=1;j<=n;j++){ const t=j/n, x=x0+(q.X-x0)*t, y=y0+(q.Y-y0)*t, dz=dzAt(x,y); const em=(q.em==null?1:q.em)*(1+dz/lh);
+        out.push(Object.assign({},q,{X:x,Y:y,Z:q.Z+dz,em,tex:dz})); if(dz>texMax) texMax=dz; texN++; } }
+    pts.length=0; for(const q of out) pts.push(q); }
   // stats
   let lenP=0,lenT=0,time=0; for(let i=1;i<pts.length;i++){ const a=pts[i-1],b=pts[i]; const s=Math.hypot(b.X-a.X,b.Y-a.Y,b.Z-a.Z); if(b.travel){ lenT+=s+2*P.hop; time+=(s+2*P.hop)/P.travelF; } else { if(!b.nd && !b.glide) lenP+=s; time+=s/b.f; } }
   let mnx=1e9,mny=1e9,mxx=-1e9,mxy=-1e9; for(const p of pts){ mnx=Math.min(mnx,p.X); mny=Math.min(mny,p.Y); mxx=Math.max(mxx,p.X); mxy=Math.max(mxy,p.Y); }
   bb={mn:[mnx,mny,0],mx:[mxx,mxy,nTot*lh]};
   const wl=perLayer.reduce((m,x)=>({lj:Math.max(m.lj,x.lj),lhop:Math.max(m.lhop,x.lhop),lfr:Math.max(m.lfr,x.lfr)}),{lj:0,lhop:0,lfr:0});
-  path={pts,layers:nTot,nB,lenP,lenT,time,wl,hops:pts.filter(p=>p.travel).length,rot:{degMin,degMax,maxStep,shift:rMax*maxStep*Math.PI/180,rMax,cover}};
+  path={pts,layers:nTot,nB,texN,texMax,lenP,lenT,time,wl,hops:pts.filter(p=>p.travel).length,rot:{degMin,degMax,maxStep,shift:rMax*maxStep*Math.PI/180,rMax,cover}};
   checks=analyze(); renderStats(); buildMesh(); }
 
 /* ================= checks (layer independent) ================= */
@@ -570,6 +588,7 @@ function renderStats(){ const p=path, c=checks; $('timeBig').innerHTML=`${fmtTim
   $('sLen').textContent=`${(p.lenP/1000).toFixed(2)} m`; $('sTrav').textContent=`${(p.lenT/1000).toFixed(2)} m（${p.hops} 回）`;
   $('hud').textContent=`${fmtTime(p.time)} · ${p.layers} 層 · 壁の線 ${c.nOpen} 本 · 持ち上げ ${p.hops} 回${P.rot?` · 回転 ${p.rot.degMin.toFixed(0)}〜${p.rot.degMax.toFixed(0)}°`:''}`;
   const W=[]; const add=(cls,t)=>W.push(`<div class="warn ${cls}">${t}</div>`);
+  if(P.texOn && p.nB>0) add(p.texMax>P.layerH?'mid':'', p.texN? `底面の一番上の層にテクスチャ（${({tatami:'畳',stripe:'縞',grid:'格子',dots:'ドット',rings:'同心円',rays:'放射'})[P.texPat]||P.texPat}・最大 ${p.texMax.toFixed(2)} mm 上げる${p.texMax>P.layerH?'。層高より高い：線が浮いて途切れやすい':''}）` : 'テクスチャ：底面の層がない');
   if(P.eFirst!==1) add(P.eFirst<0.8||P.eFirst>1.2?'mid':'', `初層（1層目とスカート）の押出は ×${P.eFirst}（押出倍率 ${P.eMul} に掛ける）`);
   { const ww=wWall(), wf=wFrame(), lh=P.layerH; $('wNote').textContent=`壁の線 ${ww.toFixed(2)} mm・枠 ${wf.toFixed(2)} mm（線幅 ${P.lineW} mm に対して）`;
     const mx=Math.max(ww,wf)*(P.useSW?P.wMax:1), mn=Math.min(ww,wf)*(P.useSW?P.wMin:1);
@@ -716,7 +735,7 @@ function gcode(M){ /* M (optional): filled with the G-code line number of every 
     if(r.nd){ out.push(`G1 F${Math.round(MP.zF*60)} X${X(r.X)} Y${Y(r.Y)} Z${f3(r.Z)}`); lastF=Math.round(MP.zF*60); continue; }
     if(r.glide){ if(!gl){ out.push(';TYPE:GLIDE'); lastK='GLIDE'; if(P.glideRet) out.push(`G1 F${Math.round(MP.retractF*60)} E${f3(E-MP.retract)} ;retract`); gl=true; lastF=-1; } const F=Math.round(r.f*60); out.push(`G1 ${F!==lastF?`F${F} `:''}X${X(r.X)} Y${Y(r.Y)}`); lastF=F; continue; }
     const tk=r.kind==='join'?'JOIN':r.kind==='frame'?'FRAME':r.kind==='fill'?'FILL':'WALL'; if(tk!==lastK){ out.push(`;TYPE:${tk}`); lastK=tk; }
-    const s=Math.hypot(r.X-q.X,r.Y-q.Y,r.Z-q.Z); E+=s*ePerMm*r.m*(r.em==null?1:r.em)*(r.layer===0?P.eFirst:1); const F=Math.round(r.f*60); let line='G1 '; if(F!==lastF){ line+=`F${F} `; lastF=F; } line+=`X${X(r.X)} Y${Y(r.Y)} E${f3(E)}`; out.push(line); }
+    const s=Math.hypot(r.X-q.X,r.Y-q.Y,r.Z-q.Z); E+=s*ePerMm*r.m*(r.em==null?1:r.em)*(r.layer===0?P.eFirst:1); const F=Math.round(r.f*60); let line='G1 '; if(F!==lastF){ line+=`F${F} `; lastF=F; } line+=`X${X(r.X)} Y${Y(r.Y)}${Math.abs(r.Z-q.Z)>1e-6?` Z${f3(r.Z)}`:''} E${f3(E)}`; out.push(line); }
   if(M){ M[p.pts.length-1]=out.length-1; const st=[]; let ln=1; for(const o of out){ st.push(ln); ln+=o.split('\n').length; } for(let k=0;k<M.length;k++) if(M[k]!=null) M[k]=st[M[k]]; }
   out.push($('gEnd').value.trim()); const txt=out.join('\n')+'\n'; return (window.ClayPrinter&&ClayPrinter.finalize)? ClayPrinter.finalize(txt,M) : txt; }
 let dlCap; async function getDl(){ if(dlCap===undefined){ try{ dlCap = window.claude?.use ? await window.claude.use('downloads') : null; }catch(e){ dlCap=null; } } return dlCap; }

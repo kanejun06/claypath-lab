@@ -70,9 +70,8 @@ function bottom(o){ const {contours,N,nB,lh,H,spiral,pitch,wallDxy,pts}=o; o.fil
       const dx=x-c.cx,dy=y-c.cy; const dd=Math.hypot(dx,dy)||1;
       pts.push({x,y,z,theta:Math.atan2(dy,dx),h:z/H,nx:dx/dd,ny:dy/dd,layer:k,bottom:true,bm,travel:s===0&&pts.length>0}); } }
   return {lastC,fillRings,fillConcave,fillZig,fillTravel,bottomWaveMax}; }
-// Surface texture on the top bottom layer: the nozzle rises while it fills, by amp × pattern(x,y) (never below the layer),
-// and pushes out more clay in proportion so the raised parts are solid. Fades to 0 within `edge` mm of the outline so the
-// wall starts on a flat ring. Pattern coordinates are in mm on the plate, rotated by `angle`.
+// Surface texture for the top bottom layer (used by ClayLine): height field amp × pattern(x,y) in mm, never negative,
+// fading to 0 within `edge` mm of the outline so the wall starts on a flat ring. Pattern coordinates are rotated by `angle`.
 const TEX={
   tatami:(u,v,p)=>{ const band=Math.floor(v/(2*p)); return 0.5-0.5*Math.cos(2*Math.PI*(u/p+0.5*band)); },   // woven: ridges shift half a pitch every band
   stripe:(u,v,p)=>0.5-0.5*Math.cos(2*Math.PI*u/p),
@@ -81,24 +80,16 @@ const TEX={
   rings:(u,v,p,r)=>0.5-0.5*Math.cos(2*Math.PI*r/p),
   rays:(u,v,p,r,th,n)=>0.5-0.5*Math.cos(n*th),
 };
-function texture(pts,o){ const {layer,lh,contour,N,pat,amp,pitch,angle,edge}=o; const fn=TEX[pat]||TEX.tatami;
-  let cx=0,cy=0; for(let i=0;i<N;i++){ cx+=contour.pts[i*2]; cy+=contour.pts[i*2+1]; } cx/=N; cy/=N;
-  let rAvg=0; for(let i=0;i<N;i++) rAvg+=Math.hypot(contour.pts[i*2]-cx,contour.pts[i*2+1]-cy); rAvg/=N;
+// returns dz(x,y) for a closed outline poly [[x,y],...] (the edge fade is measured from it)
+function texField(o){ const {poly,pat,amp,pitch,angle,edge}=o; const fn=TEX[pat]||TEX.tatami; const N=poly.length;
+  let cx=0,cy=0; for(const q of poly){ cx+=q[0]; cy+=q[1]; } cx/=N; cy/=N;
+  let rAvg=0; for(const q of poly) rAvg+=Math.hypot(q[0]-cx,q[1]-cy); rAvg/=N;
   const nRays=Math.max(3,Math.round(2*Math.PI*Math.max(rAvg-edge,pitch)/pitch));
   const ca=Math.cos(angle*Math.PI/180), sa=Math.sin(angle*Math.PI/180);
-  const edgeDist=(x,y)=>{ let m=1e18; for(let i=0;i<N;i++){ const ax=contour.pts[i*2],ay=contour.pts[i*2+1], b=(i+1)%N, bx=contour.pts[b*2],by=contour.pts[b*2+1];
-      const dx=bx-ax,dy=by-ay, L2=dx*dx+dy*dy||1e-9; let t=((x-ax)*dx+(y-ay)*dy)/L2; t=t<0?0:t>1?1:t; const d=Math.hypot(x-ax-dx*t,y-ay-dy*t); if(d<m) m=d; } return m; };
-  const dzAt=(x,y)=>{ const X=x-cx,Y=y-cy, u=X*ca+Y*sa, v=-X*sa+Y*ca, r=Math.hypot(X,Y), th=Math.atan2(Y,X);
+  const edgeDist=(x,y)=>{ let m=1e18; for(let i=0;i<N;i++){ const a=poly[i], b=poly[(i+1)%N]; const dx=b[0]-a[0],dy=b[1]-a[1], L2=dx*dx+dy*dy||1e-9;
+      let t=((x-a[0])*dx+(y-a[1])*dy)/L2; t=t<0?0:t>1?1:t; const d=Math.hypot(x-a[0]-dx*t,y-a[1]-dy*t); if(d<m) m=d; } return m; };
+  return (x,y)=>{ const X=x-cx,Y=y-cy, u=X*ca+Y*sa, v=-X*sa+Y*ca, r=Math.hypot(X,Y), th=Math.atan2(Y,X);
     let f=fn(u+1e4*pitch,v+1e4*pitch,pitch,r,th,nRays); f=Math.min(1,Math.max(0,f));
-    const e=edge>0? Math.min(1,Math.max(0,(edgeDist(x,y)-edge*0.5)/(edge*0.5))) : 1; return amp*f*e*e*(3-2*e); };
-  const step=Math.max(0.3,Math.min(0.8,pitch/6)); const out=[]; let n=0, mx=0;
-  for(let i=0;i<pts.length;i++){ const q=pts[i];
-    if(!(q.bottom&&q.layer===layer)){ out.push(q); continue; }
-    const prev=out[out.length-1];
-    if(!q.travel && prev && prev.bottom && prev.layer===layer){ const sl=Math.hypot(q.x-prev.x,q.y-prev.y), k=Math.ceil(sl/step);
-      for(let j=1;j<k;j++){ const t=j/k, x=prev.x+(q.x-prev.x)*t, y=prev.y+(q.y-prev.y)*t, dz=dzAt(x,y);
-        out.push(Object.assign({},q,{x,y,z:q.z+dz,travel:false,tex:dz,em:1+dz/lh,hh:1+dz/lh})); if(dz>mx) mx=dz; n++; } }
-    const dz=q.travel?0:dzAt(q.x,q.y); out.push(Object.assign({},q,{z:q.z+dz,tex:dz,em:1+dz/lh,hh:1+dz/lh})); if(dz>mx) mx=dz; n++; }
-  return {pts:out,n,max:mx}; }
-return {bottom, hatchSegs, inPoly, texture};
+    const e=edge>0? Math.min(1,Math.max(0,(edgeDist(x,y)-edge*0.5)/(edge*0.5))) : 1; return amp*f*e*e*(3-2*e); }; }
+return {bottom, hatchSegs, inPoly, texField};
 })();
