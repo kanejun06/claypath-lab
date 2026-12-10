@@ -442,7 +442,10 @@ const MACHINE=(location.search.match(/[?&]machine=([\w-]+)/)||[])[1];
 const PROFILE=PROFILES[MACHINE]||PROFILES.clay3040;
 const PROFILE_ID=PROFILES[MACHINE]? MACHINE : 'clay3040';
 // inputs that belong to the machine (only those a page has are touched)
-const LOCK=['lineW','layerH','filD','eMul','eFirst','baseF','vFirst','travelF','hop','bedX','bedY','skirt','gStart','gEnd'];
+const LOCK=['lineW','layerH','filD','eMul','eFirst','travelF','hop','bedX','bedY','skirt','gStart','gEnd'];
+// machine values students may change (print speeds, 2026-12-10): the page starts from the machine's value (also its reset
+// value), and loading a settings file keeps the file's speed. Ender files still never print faster than maxF (see finalize).
+const FREE=['baseF','vFirst'];
 const teacher=/[?&#]teacher\b/.test(location.search+location.hash);
 
 // "Print at clay scale" (Ender only): a small PLA model of what the clay printer would print. The page works as if it were
@@ -465,13 +468,20 @@ function eff(){ if(!scaleOn) return PROFILE; const k=scaleK(), p=Object.assign({
   Object.assign(p,{lineW:CLAY.lineW, layerH:CLAY.layerH, bedX:r1(PROFILE.bedX/k), bedY:r1(PROFILE.bedY/k), hop:r1(PROFILE.hop/k),
     baseF:r1(Math.min(PROFILE.baseF,vmax)/k), vFirst:r1(Math.min(PROFILE.vFirst,vmax)/k), travelF:r1(PROFILE.travelF/k)});
   return p; }
+function setFree(){ const PR=eff(); for(const id of FREE){ const el=document.getElementById(id); if(!el||!(id in PR)) continue;
+    el.value=PR[id]; el.defaultValue=String(PR[id]); el.disabled=false; el.classList.remove('locked'); el.removeAttribute('title'); } }
 function setValues(){ const $=id=>document.getElementById(id); const PR=eff();
   for(const id of LOCK){ const el=$(id); if(!el||!(id in PR)) continue;
     if(el.type==='checkbox') el.checked=!!PR[id]; else el.value=PR[id];
     if(!teacher){ el.disabled=true; el.title='機械の設定（変更は教員のみ）'; el.classList.add('locked'); } } }
-function setScale(on){ scaleOn=!!on; try{ localStorage.setItem('clayScale',scaleOn?'1':'0'); }catch(e){}
+function setScale(on){ const k0=scaleK(), was=scaleOn;
+  const cur=FREE.map(id=>{ const el=document.getElementById(id); return el? +el.value : null; });
+  scaleOn=!!on; try{ localStorage.setItem('clayScale',scaleOn?'1':'0'); }catch(e){}
   try{ const q=new URLSearchParams(location.search); if(scaleOn) q.set('clayscale',''); else q.delete('clayscale'); history.replaceState(null,'',location.pathname+'?'+q.toString().replace(/clayscale=(&|$)/,'clayscale$1')+location.hash); }catch(e){}
-  setValues(); applySoft(true); for(const id of LOCK){ const el=document.getElementById(id); if(!el) continue; el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true})); }
+  setValues(); setFree();
+  if(was!==scaleOn) FREE.forEach((id,i)=>{ const el=document.getElementById(id); if(!el||cur[i]==null||!isFinite(cur[i])) return; // keep the student's speed: real speed stays the same
+    el.value= Math.round((scaleOn? cur[i]/k0 : cur[i]*k0)*100)/100; });
+  applySoft(true); for(const id of LOCK.concat(FREE)){ const el=document.getElementById(id); if(!el) continue; el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true})); }
   scaleUI(); }
 // In clay-scale mode the machine fields hold clay-size values; show what the printer really does next to them.
 const REAL={lineW:'mm', layerH:'mm', baseF:'mm/s', vFirst:'mm/s', travelF:'mm/s', bedX:''};
@@ -505,10 +515,10 @@ const family=k=> k==='clay3040'||/\+clayscale$/.test(k||'')? 'clay' : k;
 // after loading a settings file made on another machine: keep this machine's tuned values (the file's are for that machine).
 // Returns a note for the page's message, or ''.
 function adopt(o){ const fk=keyOfFile(o); if(!fk||fk===key()) return '';
-  applySoft(false); const fn=PROFILES[fk.replace(/\+clayscale$/,'')];
+  applySoft(false); if(family(fk)!==family(key())) setFree(); const fn=PROFILES[fk.replace(/\+clayscale$/,'')];
   return `（${fn?fn.short:fk}${/\+clayscale$/.test(fk)?'・粘土の縮尺':''} の設定。機械の値はこの機械のものを使う${family(fk)===family(key())?'':'。大きさや太さの感じが変わる場合がある'}）`; }
 let applied=false;
-function apply(){ setValues(); if(applied) return; applied=true;
+function apply(){ setValues(); if(applied) return; applied=true; setFree();
   applySoft(false);
   const st=document.createElement('style'); st.textContent='.locked{opacity:.65;cursor:not-allowed}.mbanner{font-size:11px;padding:1px 7px;white-space:nowrap;align-self:center;border-radius:4px;border:1px solid var(--line);color:var(--fg2)}.mbanner.t{border-color:var(--warn);color:var(--warn)}.mscale{font-size:11px;display:inline-flex;gap:4px;align-items:center;align-self:center;white-space:nowrap;padding:1px 7px;border-radius:4px;border:1px solid var(--line);color:var(--fg2);cursor:pointer}.mscale.on{border-color:var(--acc,#2a6);color:var(--fg)}.row:has(>.mreal){flex-wrap:wrap;row-gap:0}.mreal{flex-basis:100%;text-align:right;font-size:11px;color:var(--acc,#2a6);margin-top:-2px}'; document.head.appendChild(st);
   const hd=document.querySelector('header'); if(hd){ const b=document.createElement('span'); b.className='mbanner'+(teacher?' t':'');
