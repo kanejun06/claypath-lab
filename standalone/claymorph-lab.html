@@ -495,10 +495,12 @@ const MACHINE=(location.search.match(/[?&]machine=([\w-]+)/)||[])[1];
 const PROFILE=PROFILES[MACHINE]||PROFILES.clay3040;
 const PROFILE_ID=PROFILES[MACHINE]? MACHINE : 'clay3040';
 // inputs that belong to the machine (only those a page has are touched)
-const LOCK=['lineW','layerH','filD','eMul','eFirst','travelF','hop','bedX','bedY','skirt','gStart','gEnd'];
-// machine values students may change (print speeds, 2026-12-10): the page starts from the machine's value (also its reset
-// value), and loading a settings file keeps the file's speed. Ender files still never print faster than maxF (see finalize).
-const FREE=['baseF','vFirst'];
+const LOCK=['lineW','layerH','filD','travelF','hop','bedX','bedY','skirt','gStart','gEnd'];
+// machine values students may change (print speeds 2026-12-10, extrusion multipliers 2026-12-17): the page starts from the
+// machine's value (also its reset value), and loading a settings file keeps the file's value. Ender files still never print
+// faster than maxF, nor with a bead thicker than CROSS_MAX (see finalize).
+const FREE=['baseF','vFirst','eMul','eFirst'];
+const FREE_SPEED=['baseF','vFirst']; // converted when clay scale is toggled (the multipliers stay as they are)
 const teacher=/[?&#]teacher\b/.test(location.search+location.hash);
 
 // "Print at clay scale" (Ender only): a small PLA model of what the clay printer would print. The page works as if it were
@@ -532,7 +534,8 @@ function setScale(on){ const k0=scaleK(), was=scaleOn;
   scaleOn=!!on; try{ localStorage.setItem('clayScale',scaleOn?'1':'0'); }catch(e){}
   try{ const q=new URLSearchParams(location.search); if(scaleOn) q.set('clayscale',''); else q.delete('clayscale'); history.replaceState(null,'',location.pathname+'?'+q.toString().replace(/clayscale=(&|$)/,'clayscale$1')+location.hash); }catch(e){}
   setValues(); setFree();
-  if(was!==scaleOn) FREE.forEach((id,i)=>{ const el=document.getElementById(id); if(!el||cur[i]==null||!isFinite(cur[i])) return; // keep the student's speed: real speed stays the same
+  if(was!==scaleOn) FREE.forEach((id,i)=>{ const el=document.getElementById(id); if(!el||cur[i]==null||!isFinite(cur[i])) return;
+    if(!FREE_SPEED.includes(id)){ el.value=cur[i]; return; } // multipliers: as they were; speeds: real speed stays the same
     el.value= Math.round((scaleOn? cur[i]/k0 : cur[i]*k0)*100)/100; });
   applySoft(true); for(const id of LOCK.concat(FREE)){ const el=document.getElementById(id); if(!el) continue; el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true})); }
   scaleUI(); }
